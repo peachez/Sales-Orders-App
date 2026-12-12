@@ -22,7 +22,45 @@ export const CUSTOMER_FIELDS = [
 
 export const ORDER_FIELDS = [
   { key: 'orderDate', label: 'Order date', type: 'date', required: true, default: 'today' },
-  { key: 'item', label: 'Item', type: 'text', required: true },
+  { key: 'itemQty', label: 'Item quantity', type: 'number', required: true, default: 'name',
+    defaultOrder: 0, },
+  { key: 'itemUnit',
+    label: 'Item Unit',
+    type: 'select',
+    required: true,
+    options: [
+        {
+          defaultSingularName: 'Bundle',
+          defaultPluralName: 'Bundles'
+        },
+        {
+          defaultSingularName: 'Tote',
+          defaultPluralName: 'Totes'
+        },
+        {
+          defaultSingularName: '5 Gallon Bucket',
+          defaultPluralName: '5 Gallon Buckets'
+        },
+        {
+          defaultSingularName: 'Starter Kit',
+          defaultPluralName: 'Starter Kits'
+        },
+        {
+          defaultSingularName: 'Other',
+          defaultPluralName: 'Other'
+        }
+      ],
+    default: 'name',
+    defaultOrder: 1,
+  },
+  { key: 'item',
+    label: 'Item Unit',
+    type: 'select',
+    required: true,
+    options: ['Pine', 'Mesquite', 'Cedar', 'Mulberry', 'Oak', 'Firepit', 'Other'],
+    default: 'name',
+    defaultOrder: 2,
+  },
   { key: 'amountPaid', label: 'Amount paid', type: 'money', required: true },
   {
     key: 'paymentMethod',

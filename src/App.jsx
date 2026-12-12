@@ -346,13 +346,33 @@ function Shell({ tab, onTab, configured, toast, children }) {
 /* ------------------------------ lists ------------------------------ */
 
 function OrderCard({ order, name, onClick }) {
+  const getDefaultName = () => {
+    const typeSingPluralKey = Number(order.itemQty) === 1 ? 'defaultSingularName' : 'defaultPluralName';
+    return ORDER_FIELDS
+      .filter((f) => f.default === 'name')
+      .sort((a, b) => (a.defaultOrder || 0) - (b.defaultOrder || 0))
+      .map((f) => {
+        if (f.key === 'itemUnit') {
+          const option = f.options.find((o) => o.defaultSingularName === order[f.key] || o.defaultPluralName === order[f.key]);
+          return option ? option[typeSingPluralKey] : order[f.key];
+        }
+        return order[f.key];
+      })
+      // add the word "of" between itemUnit and item, if both are present
+      .filter(Boolean)
+      .reduce((acc, curr, index, arr) => {
+        console.log(arr);
+        return `${acc} ${curr}${(index === 1 && arr.length > 2) ? ' of ' : ''}`;
+      });
+  };
+
   return (
     <button className="card" onClick={onClick}>
       <div className="card-top">
-        <span className="name">{name ?? order.item}</span>
+        <span className="name">{name || getDefaultName()}</span>
         <span className="amount">{money(order.amountPaid)}</span>
       </div>
-      {name && <div className="card-mid">{order.item}</div>}
+      {name && <div className="card-mid">{getDefaultName()}</div>}
       <div className="card-bot">
         {order.paymentMethod && <span className="pill">{order.paymentMethod}</span>}
         {order.source && <span className="pill">{order.source}</span>}
