@@ -12,7 +12,9 @@ A phone-friendly React app that stores orders in a Google Sheet. No Google Cloud
    - Who has access: **Anyone**
 5. Authorize when prompted, then copy the **Web App URL** (ends in `/exec`).
 
-The script creates an `Orders` tab with headers automatically on first use.
+The script creates two tabs automatically on first use: `Customers` (one row per person) and `Orders` (one row per order, linked to a customer by `customerId`, with the customer's name copied in for easy reading in the sheet).
+
+> **Upgrading from the first version?** The old single `Orders` tab has a different layout. Delete it (or rename it, e.g. `Orders old`) before using this version so a fresh one is created.
 
 > Whenever you edit `Code.gs` later, use **Deploy → Manage deployments → Edit → New version** so the URL keeps working.
 
@@ -37,9 +39,13 @@ Upload the `dist/` folder to any static host (Netlify Drop, Cloudflare Pages, Gi
 
 ## Adding fields later
 
-Edit the `FIELDS` list in `src/fields.js`. Each entry becomes a form input and a sheet column. The Apps Script adds any missing column header automatically the first time an order with that field is saved. Old rows simply stay blank for the new column.
+Edit `CUSTOMER_FIELDS` or `ORDER_FIELDS` in `src/fields.js`. Each entry becomes a form input and a column on the matching sheet tab. The Apps Script adds any missing column header automatically the first time an order with that field is saved. Old rows simply stay blank for the new column.
 
 Fields you can use: `text`, `tel`, `number`, `money`, `select` (with `options`), `textarea`, `date`.
+
+## Source dropdown
+
+"Where the sale came from" is a dropdown. Edit its `options` in `src/fields.js` to change the built-in choices. Picking **Other (add new)…** reveals a text box. Whatever you type is saved with the order and appears as a normal dropdown choice from then on. Put `allowOther: true` on any other `select` field to get the same behavior.
 
 ## Security note
 

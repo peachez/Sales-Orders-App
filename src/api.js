@@ -31,10 +31,15 @@ async function parse(res) {
   return data;
 }
 
-export async function listOrders() {
+// Returns { customers: [...], orders: [...] }
+export async function listAll() {
   const { url, token } = getConfig();
   const res = await fetch(`${url}?action=list&token=${encodeURIComponent(token)}`);
-  return (await parse(res)).orders;
+  const data = await parse(res);
+  if (!data.customers || !data.orders) {
+    throw new Error('The sheet script is out of date. Paste the new Code.gs and deploy a new version.');
+  }
+  return { customers: data.customers, orders: data.orders };
 }
 
 async function post(body) {
@@ -47,6 +52,7 @@ async function post(body) {
   return parse(res);
 }
 
-export const addOrder = (order) => post({ action: 'add', order }).then((d) => d.order);
-export const updateOrder = (order) => post({ action: 'update', order }).then((d) => d.order);
-export const deleteOrder = (id) => post({ action: 'delete', id });
+// sheet is 'Customers' or 'Orders'
+export const addRecord = (sheet, record) => post({ action: 'add', sheet, record }).then((d) => d.record);
+export const updateRecord = (sheet, record) => post({ action: 'update', sheet, record }).then((d) => d.record);
+export const deleteRecord = (sheet, id) => post({ action: 'delete', sheet, id });

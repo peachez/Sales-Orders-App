@@ -1,44 +1,75 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  FIELDS,
-  TITLE_FIELDS,
-  SUBTITLE_FIELD,
-  AMOUNT_FIELD,
-  SEARCH_FIELDS,
-} from './fields.js';
-import {
-  addOrder,
-  updateOrder,
-  deleteOrder,
-  listOrders,
-  getConfig,
-  saveConfig,
-  clearConfig,
-} from './api.js';
+import { CUSTOMER_FIELDS, ORDER_FIELDS } from './fields.js';
+import * as api from './api.js';
 
-const emptyForm = () =>
-  Object.fromEntries(FIELDS.map((f) => [f.key, f.type === 'select' ? '' : '']));
+const OTHER = '__other__';
+
+/* ----------------------------- helpers ----------------------------- */
+
+const todayStr = () => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+
+const fullName = (c) =>
+  c ? [c.firstName, c.lastName].filter(Boolean).join(' ') || '(no name)' : '(deleted customer)';
 
 const money = (v) => {
   const n = parseFloat(v);
   return Number.isFinite(n) ? n.toLocaleString(undefined, { style: 'currency', currency: 'USD' }) : '';
 };
 
-const fmtDate = (iso) => {
-  if (!iso) return '';
-  const d = new Date(iso);
+const fmtDate = (v) => {
+  if (!v) return '';
+  const s = String(v);
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00`) : new Date(s);
   return isNaN(d) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 };
 
+const orderSortKey = (o) => `${String(o.orderDate || o.createdAt || '').slice(0, 10)}|${o.createdAt || ''}`;
+const byNewest = (a, b) => orderSortKey(b).localeCompare(orderSortKey(a));
+
+const uniqueCI = (list) => {
+  const seen = new Set();
+  return list.filter((v) => {
+    const k = String(v).trim().toLowerCase();
+    if (!k || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+};
+
+const initialValues = (fields, existing) =>
+  Object.fromEntries(
+    fields.map((f) => {
+      let v = existing ? existing[f.key] ?? '' : f.default === 'today' ? todayStr() : '';
+      v = String(v ?? '');
+      if (f.type === 'date') v = v.slice(0, 10);
+      return [f.key, v];
+    })
+  );
+
+const prepare = (fields, form) =>
+  Object.fromEntries(
+    fields.map((f) => {
+      let v = String(form[f.key] ?? '').trim();
+      if ((f.type === 'money' || f.type === 'number') && v !== '') v = Number(v);
+      return [f.key, v];
+    })
+  );
+
+/* ------------------------------- app ------------------------------- */
+
 export default function App() {
-  const [config, setConfig] = useState(getConfig());
+  const [config, setConfig] = useState(api.getConfig());
   const [tab, setTab] = useState('orders');
+  const [sub, setSub] = useState(null); // detail screen: { type, id?, customerId?, back }
+  const [customers, setCustomers] = useState([]);
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
-  const [editing, setEditing] = useState(null); // order being edited, or null
-  const [query, setQuery] = useState('');
 
   const configured = Boolean(config.url && config.token);
 
@@ -52,7 +83,9 @@ export default function App() {
     setLoading(true);
     setError('');
     try {
-      setOrders(await listOrders());
+      const data = await api.listAll();
+      setCustomers(data.customers);
+      setOrders(data.orders);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -64,38 +97,98 @@ export default function App() {
     refresh();
   }, [refresh]);
 
-  const handleSave = async (form, existing) => {
+  const customerById = useMemo(() => new Map(customers.map((c) => [String(c.id), c])), [customers]);
+
+  const statsByCustomer = useMemo(() => {
+    const m = new Map();
+    orders.forEach((o) => {
+      const k = String(o.customerId);
+      const s = m.get(k) || { count: 0, total: 0, last: '' };
+      s.count += 1;
+      s.total += parseFloat(o.amountPaid) || 0;
+      const d = String(o.orderDate || o.createdAt || '').slice(0, 10);
+      if (d > s.last) s.last = d;
+      m.set(k, s);
+    });
+    return m;
+  }, [orders]);
+
+  const go = (next) => setSub({ ...next, back: sub });
+  const close = () => setSub(sub?.back ?? null);
+  const switchTab = (t) => {
+    setSub(null);
+    setTab(t);
+  };
+
+  /* ---- mutations ---- */
+
+  const saveCustomer = async (form, existing) => {
     if (existing) {
-      const saved = await updateOrder({ ...form, id: existing.id });
-      setOrders((os) => os.map((o) => (o.id === saved.id ? saved : o)));
-      showToast('Order updated');
-    } else {
-      const saved = await addOrder(form);
-      setOrders((os) => [...os, saved]);
-      showToast('Order saved to sheet');
+      const saved = await api.updateRecord('Customers', { ...form, id: existing.id });
+      setCustomers((cs) => cs.map((c) => (c.id === saved.id ? saved : c)));
+      showToast('Customer updated');
+      return saved;
+    }
+    const saved = await api.addRecord('Customers', form);
+    setCustomers((cs) => [...cs, saved]);
+    showToast('Customer added');
+    return saved;
+  };
+
+  const removeCustomer = async (customer) => {
+    await api.deleteRecord('Customers', customer.id);
+    setCustomers((cs) => cs.filter((c) => c.id !== customer.id));
+    showToast('Customer deleted');
+  };
+
+  // payload: { customerId, customerDraft, order }
+  const saveOrder = async ({ customerId, customerDraft, order }, existing) => {
+    let cid = customerId;
+    let created = null;
+    if (customerDraft) {
+      created = await api.addRecord('Customers', customerDraft);
+      setCustomers((cs) => [...cs, created]);
+      cid = created.id;
+    }
+    try {
+      if (existing) {
+        const saved = await api.updateRecord('Orders', { ...order, customerId: cid, id: existing.id });
+        setOrders((os) => os.map((o) => (o.id === saved.id ? saved : o)));
+        showToast('Order updated');
+      } else {
+        const saved = await api.addRecord('Orders', { ...order, customerId: cid });
+        setOrders((os) => [...os, saved]);
+        showToast('Order saved to sheet');
+      }
+    } catch (e) {
+      // The new customer was already saved; let the form reuse it on retry.
+      if (created) e.createdCustomerId = created.id;
+      throw e;
     }
   };
 
-  const handleDelete = async (order) => {
-    await deleteOrder(order.id);
+  const removeOrder = async (order) => {
+    await api.deleteRecord('Orders', order.id);
     setOrders((os) => os.filter((o) => o.id !== order.id));
-    setEditing(null);
     showToast('Order deleted');
   };
 
+  /* ---- screens ---- */
+
   if (!configured || tab === 'settings') {
     return (
-      <Shell tab="settings" setTab={setTab} configured={configured} toast={toast}>
+      <Shell tab="settings" onTab={switchTab} configured={configured} toast={toast}>
         <Settings
           config={config}
           onSave={(c) => {
-            saveConfig(c);
-            setConfig(getConfig());
+            api.saveConfig(c);
+            setConfig(api.getConfig());
             setTab('orders');
           }}
           onClear={() => {
-            clearConfig();
-            setConfig(getConfig());
+            api.clearConfig();
+            setConfig(api.getConfig());
+            setCustomers([]);
             setOrders([]);
           }}
         />
@@ -103,50 +196,124 @@ export default function App() {
     );
   }
 
+  let body = null;
+
+  if (sub?.type === 'customer') {
+    const c = customerById.get(String(sub.id));
+    body = c ? (
+      <CustomerDetail
+        customer={c}
+        orders={orders.filter((o) => String(o.customerId) === String(c.id)).sort(byNewest)}
+        onBack={close}
+        onEdit={() => go({ type: 'editCustomer', id: c.id })}
+        onNewOrder={() => go({ type: 'order', customerId: c.id })}
+        onOpenOrder={(o) => go({ type: 'order', id: o.id })}
+      />
+    ) : (
+      <p className="muted center">Customer not found.</p>
+    );
+  } else if (sub?.type === 'editCustomer' || sub?.type === 'newCustomer') {
+    const c = sub.type === 'editCustomer' ? customerById.get(String(sub.id)) : null;
+    const orderCount = c ? statsByCustomer.get(String(c.id))?.count || 0 : 0;
+    body = (
+      <CustomerForm
+        key={sub.id || 'new'}
+        existing={c}
+        orderCount={orderCount}
+        onSave={async (form) => {
+          const saved = await saveCustomer(form, c);
+          if (c) close();
+          else setSub({ type: 'customer', id: saved.id, back: sub.back });
+        }}
+        onCancel={close}
+        onDelete={
+          c && orderCount === 0
+            ? async () => {
+                await removeCustomer(c);
+                setSub(null);
+              }
+            : null
+        }
+      />
+    );
+  } else if (sub?.type === 'order') {
+    const existing = sub.id ? orders.find((o) => o.id === sub.id) : null;
+    body = (
+      <OrderForm
+        key={sub.id || `new-${sub.customerId || ''}`}
+        existing={existing}
+        presetCustomerId={sub.customerId}
+        customers={customers}
+        orders={orders}
+        onSave={async (payload) => {
+          await saveOrder(payload, existing);
+          close();
+        }}
+        onCancel={close}
+        onDelete={
+          existing
+            ? async () => {
+                await removeOrder(existing);
+                setSub(null);
+              }
+            : null
+        }
+      />
+    );
+  } else if (tab === 'new') {
+    body = (
+      <OrderForm
+        key="new"
+        customers={customers}
+        orders={orders}
+        onSave={async (payload) => {
+          await saveOrder(payload, null);
+          switchTab('orders');
+        }}
+        onCancel={() => switchTab('orders')}
+      />
+    );
+  } else if (tab === 'customers') {
+    body = (
+      <CustomerList
+        customers={customers}
+        stats={statsByCustomer}
+        loading={loading}
+        error={error}
+        onRefresh={refresh}
+        onOpen={(c) => go({ type: 'customer', id: c.id })}
+        onAdd={() => go({ type: 'newCustomer' })}
+      />
+    );
+  } else {
+    body = (
+      <OrderList
+        orders={orders}
+        customerById={customerById}
+        loading={loading}
+        error={error}
+        onRefresh={refresh}
+        onOpen={(o) => go({ type: 'order', id: o.id })}
+      />
+    );
+  }
+
   return (
-    <Shell tab={tab} setTab={setTab} configured toast={toast}>
-      {tab === 'new' && (
-        <OrderForm
-          key="new"
-          onSave={async (form) => {
-            await handleSave(form, null);
-            setTab('orders');
-          }}
-          onCancel={() => setTab('orders')}
-        />
-      )}
-
-      {tab === 'orders' && editing && (
-        <OrderForm
-          key={editing.id}
-          existing={editing}
-          onSave={async (form) => {
-            await handleSave(form, editing);
-            setEditing(null);
-          }}
-          onCancel={() => setEditing(null)}
-          onDelete={() => handleDelete(editing)}
-        />
-      )}
-
-      {tab === 'orders' && !editing && (
-        <OrderList
-          orders={orders}
-          loading={loading}
-          error={error}
-          query={query}
-          setQuery={setQuery}
-          onRefresh={refresh}
-          onOpen={setEditing}
-        />
-      )}
+    <Shell tab={tab} onTab={switchTab} configured toast={toast}>
+      {body}
     </Shell>
   );
 }
 
 /* ------------------------------ layout ------------------------------ */
 
-function Shell({ tab, setTab, configured, toast, children }) {
+function Shell({ tab, onTab, configured, toast, children }) {
+  const items = [
+    ['orders', '▤', 'Orders'],
+    ['customers', '☺', 'Customers'],
+    ['new', '＋', 'New order'],
+    ['settings', '⚙', 'Settings'],
+  ];
   return (
     <div className="app">
       <header className="topbar">
@@ -154,86 +321,102 @@ function Shell({ tab, setTab, configured, toast, children }) {
         <span className="sub">Desert Firewood</span>
       </header>
       <main className="content">{children}</main>
-      {toast && <div className="toast" role="status">{toast}</div>}
+      {toast && (
+        <div className="toast" role="status">
+          {toast}
+        </div>
+      )}
       <nav className="tabbar">
-        <button
-          className={tab === 'orders' ? 'active' : ''}
-          disabled={!configured}
-          onClick={() => setTab('orders')}
-        >
-          <span aria-hidden>▤</span>Orders
-        </button>
-        <button
-          className={tab === 'new' ? 'active' : ''}
-          disabled={!configured}
-          onClick={() => setTab('new')}
-        >
-          <span aria-hidden>＋</span>New
-        </button>
-        <button className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
-          <span aria-hidden>⚙</span>Settings
-        </button>
+        {items.map(([key, icon, label]) => (
+          <button
+            key={key}
+            className={tab === key ? 'active' : ''}
+            disabled={!configured && key !== 'settings'}
+            onClick={() => onTab(key)}
+          >
+            <span aria-hidden>{icon}</span>
+            {label}
+          </button>
+        ))}
       </nav>
     </div>
   );
 }
 
-/* ------------------------------ list ------------------------------ */
+/* ------------------------------ lists ------------------------------ */
 
-function OrderList({ orders, loading, error, query, setQuery, onRefresh, onOpen }) {
+function OrderCard({ order, name, onClick }) {
+  return (
+    <button className="card" onClick={onClick}>
+      <div className="card-top">
+        <span className="name">{name ?? order.item}</span>
+        <span className="amount">{money(order.amountPaid)}</span>
+      </div>
+      {name && <div className="card-mid">{order.item}</div>}
+      <div className="card-bot">
+        {order.paymentMethod && <span className="pill">{order.paymentMethod}</span>}
+        {order.source && <span className="pill">{order.source}</span>}
+        <span className="muted">{fmtDate(order.orderDate || order.createdAt)}</span>
+      </div>
+    </button>
+  );
+}
+
+function Toolbar({ query, setQuery, placeholder, onRefresh, loading }) {
+  return (
+    <div className="toolbar">
+      <input
+        type="search"
+        placeholder={placeholder}
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      <button className="btn ghost" onClick={onRefresh} disabled={loading} aria-label="Refresh">
+        {loading ? '…' : '↻'}
+      </button>
+    </div>
+  );
+}
+
+function OrderList({ orders, customerById, loading, error, onRefresh, onOpen }) {
+  const [query, setQuery] = useState('');
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const sorted = [...orders].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const sorted = [...orders].sort(byNewest);
     if (!q) return sorted;
-    return sorted.filter((o) =>
-      SEARCH_FIELDS.some((k) => String(o[k] ?? '').toLowerCase().includes(q))
-    );
-  }, [orders, query]);
+    return sorted.filter((o) => {
+      const hay = [fullName(customerById.get(String(o.customerId))), ...ORDER_FIELDS.map((f) => o[f.key])]
+        .map((v) => String(v ?? '').toLowerCase())
+        .join(' ');
+      return hay.includes(q);
+    });
+  }, [orders, query, customerById]);
 
-  const total = filtered.reduce((s, o) => s + (parseFloat(o[AMOUNT_FIELD]) || 0), 0);
+  const total = filtered.reduce((s, o) => s + (parseFloat(o.amountPaid) || 0), 0);
 
   return (
     <>
-      <div className="toolbar">
-        <input
-          type="search"
-          placeholder="Search orders…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <button className="btn ghost" onClick={onRefresh} disabled={loading}>
-          {loading ? '…' : '↻'}
-        </button>
-      </div>
-
+      <Toolbar query={query} setQuery={setQuery} placeholder="Search orders…" onRefresh={onRefresh} loading={loading} />
       {error && <div className="banner error">{error}</div>}
-
       <div className="summary">
-        <span>{filtered.length} order{filtered.length === 1 ? '' : 's'}</span>
+        <span>
+          {filtered.length} order{filtered.length === 1 ? '' : 's'}
+        </span>
         <strong>{money(total) || '$0.00'}</strong>
       </div>
-
       {loading && orders.length === 0 && <p className="muted center">Loading…</p>}
       {!loading && !error && filtered.length === 0 && (
-        <p className="muted center">{query ? 'No matches.' : 'No orders yet. Tap New to add one.'}</p>
+        <p className="muted center">{query ? 'No matches.' : 'No orders yet. Tap New order to add one.'}</p>
       )}
-
       <ul className="cards">
         {filtered.map((o) => (
           <li key={o.id}>
-            <button className="card" onClick={() => onOpen(o)}>
-              <div className="card-top">
-                <span className="name">
-                  {TITLE_FIELDS.map((k) => o[k]).filter(Boolean).join(' ') || '(no name)'}
-                </span>
-                <span className="amount">{money(o[AMOUNT_FIELD])}</span>
-              </div>
-              <div className="card-mid">{o[SUBTITLE_FIELD]}</div>
-              <div className="card-bot">
-                {o.paymentMethod && <span className="pill">{o.paymentMethod}</span>}
-                <span className="muted">{fmtDate(o.createdAt)}</span>
-              </div>
-            </button>
+            <OrderCard
+              order={o}
+              name={fullName(customerById.get(String(o.customerId)))}
+              onClick={() => onOpen(o)}
+            />
           </li>
         ))}
       </ul>
@@ -241,28 +424,226 @@ function OrderList({ orders, loading, error, query, setQuery, onRefresh, onOpen 
   );
 }
 
-/* ------------------------------ form ------------------------------ */
+function CustomerList({ customers, stats, loading, error, onRefresh, onOpen, onAdd }) {
+  const [query, setQuery] = useState('');
 
-function OrderForm({ existing, onSave, onCancel, onDelete }) {
-  const [form, setForm] = useState(() => {
-    if (!existing) return emptyForm();
-    const f = emptyForm();
-    FIELDS.forEach((fl) => (f[fl.key] = existing[fl.key] ?? ''));
-    return f;
-  });
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const sorted = [...customers].sort((a, b) => fullName(a).localeCompare(fullName(b)));
+    if (!q) return sorted;
+    return sorted.filter((c) =>
+      CUSTOMER_FIELDS.map((f) => String(c[f.key] ?? '').toLowerCase())
+        .join(' ')
+        .includes(q)
+    );
+  }, [customers, query]);
+
+  return (
+    <>
+      <Toolbar query={query} setQuery={setQuery} placeholder="Search customers…" onRefresh={onRefresh} loading={loading} />
+      {error && <div className="banner error">{error}</div>}
+      <div className="summary">
+        <span>
+          {filtered.length} customer{filtered.length === 1 ? '' : 's'}
+        </span>
+        <button className="btn small primary" onClick={onAdd}>
+          ＋ Add customer
+        </button>
+      </div>
+      {loading && customers.length === 0 && <p className="muted center">Loading…</p>}
+      {!loading && !error && filtered.length === 0 && (
+        <p className="muted center">{query ? 'No matches.' : 'No customers yet.'}</p>
+      )}
+      <ul className="cards">
+        {filtered.map((c) => {
+          const s = stats.get(String(c.id));
+          return (
+            <li key={c.id}>
+              <button className="card" onClick={() => onOpen(c)}>
+                <div className="card-top">
+                  <span className="name">{fullName(c)}</span>
+                  <span className="amount">{s ? money(s.total) : ''}</span>
+                </div>
+                {(c.phone || c.address) && (
+                  <div className="card-mid muted">{[c.phone, c.address].filter(Boolean).join(' · ')}</div>
+                )}
+                <div className="card-bot muted">
+                  {s ? `${s.count} order${s.count === 1 ? '' : 's'} · last ${fmtDate(s.last)}` : 'No orders yet'}
+                </div>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
+/* ---------------------------- customer pages ---------------------------- */
+
+function CustomerDetail({ customer, orders, onBack, onEdit, onNewOrder, onOpenOrder }) {
+  const total = orders.reduce((s, o) => s + (parseFloat(o.amountPaid) || 0), 0);
+  return (
+    <>
+      <button className="btn link-plain back" onClick={onBack}>
+        ‹ Back
+      </button>
+      <section className="panel">
+        <h2>{fullName(customer)}</h2>
+        {customer.phone && (
+          <p>
+            <a href={`tel:${customer.phone}`}>{String(customer.phone)}</a>
+          </p>
+        )}
+        {customer.address && <p>{customer.address}</p>}
+        {customer.notes && <p className="muted">{customer.notes}</p>}
+        <div className="stats">
+          <div>
+            <strong>{orders.length}</strong>
+            <span>orders</span>
+          </div>
+          <div>
+            <strong>{money(total) || '$0.00'}</strong>
+            <span>total paid</span>
+          </div>
+        </div>
+        <div className="actions two">
+          <button className="btn primary" onClick={onNewOrder}>
+            ＋ New order
+          </button>
+          <button className="btn ghost" onClick={onEdit}>
+            Edit customer
+          </button>
+        </div>
+      </section>
+
+      <h3 className="section-title">Order history</h3>
+      {orders.length === 0 && <p className="muted center">No orders yet.</p>}
+      <ul className="cards">
+        {orders.map((o) => (
+          <li key={o.id}>
+            <OrderCard order={o} onClick={() => onOpenOrder(o)} />
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function CustomerForm({ existing, orderCount, onSave, onCancel, onDelete }) {
+  const [form, setForm] = useState(() => initialValues(CUSTOMER_FIELDS, existing));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
-
-  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
   const submit = async (e) => {
     e.preventDefault();
     setBusy(true);
     setErr('');
     try {
-      await onSave(form);
+      await onSave(prepare(CUSTOMER_FIELDS, form));
     } catch (e2) {
+      setErr(e2.message);
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await onDelete();
+    } catch (e2) {
+      setErr(e2.message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="form" onSubmit={submit}>
+      <h2>{existing ? 'Edit customer' : 'New customer'}</h2>
+      {CUSTOMER_FIELDS.map((f) => (
+        <label key={f.key} className="field">
+          <span>
+            {f.label}
+            {f.required && <em> *</em>}
+          </span>
+          <Input field={f} value={form[f.key]} onChange={(v) => setForm((s) => ({ ...s, [f.key]: v }))} />
+        </label>
+      ))}
+      {err && <div className="banner error">{err}</div>}
+      <div className="actions">
+        <button type="submit" className="btn primary" disabled={busy}>
+          {busy ? 'Saving…' : existing ? 'Save changes' : 'Save customer'}
+        </button>
+        <button type="button" className="btn ghost" onClick={onCancel} disabled={busy}>
+          Cancel
+        </button>
+      </div>
+      {existing && (
+        <div className="danger">
+          {onDelete ? (
+            !confirmDelete ? (
+              <button type="button" className="btn link" onClick={() => setConfirmDelete(true)}>
+                Delete this customer
+              </button>
+            ) : (
+              <button type="button" className="btn danger-btn" onClick={remove} disabled={busy}>
+                Tap again to permanently delete
+              </button>
+            )
+          ) : (
+            <p className="muted small">
+              This customer has {orderCount} order{orderCount === 1 ? '' : 's'}. Delete or move them before
+              deleting the customer.
+            </p>
+          )}
+        </div>
+      )}
+    </form>
+  );
+}
+
+/* ------------------------------ order form ------------------------------ */
+
+function OrderForm({ existing, presetCustomerId, customers, orders, onSave, onCancel, onDelete }) {
+  const [customerId, setCustomerId] = useState(String(existing?.customerId ?? presetCustomerId ?? ''));
+  const [mode, setMode] = useState(!existing && customers.length === 0 ? 'new' : 'pick');
+  const [draft, setDraft] = useState(() => initialValues(CUSTOMER_FIELDS, null));
+  const [form, setForm] = useState(() => initialValues(ORDER_FIELDS, existing));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const selected = customers.find((c) => String(c.id) === customerId) || null;
+
+  // Distinct values already used in orders, so a newly typed "Other" shows up as a normal choice next time.
+  const extras = useMemo(() => {
+    const out = {};
+    ORDER_FIELDS.filter((f) => f.allowOther).forEach((f) => {
+      out[f.key] = uniqueCI(orders.map((o) => String(o[f.key] ?? '').trim()));
+    });
+    return out;
+  }, [orders]);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setErr('');
+    if (mode === 'pick' && !selected) {
+      setErr('Choose a customer or add a new one.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await onSave({
+        customerId: mode === 'pick' ? customerId : '',
+        customerDraft: mode === 'new' ? prepare(CUSTOMER_FIELDS, draft) : null,
+        order: prepare(ORDER_FIELDS, form),
+      });
+    } catch (e2) {
+      if (e2.createdCustomerId) {
+        setCustomerId(String(e2.createdCustomerId));
+        setMode('pick');
+      }
       setErr(e2.message);
       setBusy(false);
     }
@@ -282,13 +663,63 @@ function OrderForm({ existing, onSave, onCancel, onDelete }) {
     <form className="form" onSubmit={submit}>
       <h2>{existing ? 'Edit order' : 'New order'}</h2>
 
-      {FIELDS.map((f) => (
+      <div className="field">
+        <span>
+          Customer<em> *</em>
+        </span>
+        {selected ? (
+          <div className="chip-row">
+            <div>
+              <strong>{fullName(selected)}</strong>
+              <div className="muted small">{[selected.phone, selected.address].filter(Boolean).join(' · ')}</div>
+            </div>
+            <button type="button" className="btn link-plain" onClick={() => setCustomerId('')}>
+              Change
+            </button>
+          </div>
+        ) : mode === 'new' ? (
+          <div className="panel">
+            <p className="muted small">New customer</p>
+            {CUSTOMER_FIELDS.map((f) => (
+              <label key={f.key} className="field">
+                <span>
+                  {f.label}
+                  {f.required && <em> *</em>}
+                </span>
+                <Input field={f} value={draft[f.key]} onChange={(v) => setDraft((s) => ({ ...s, [f.key]: v }))} />
+              </label>
+            ))}
+            {customers.length > 0 && (
+              <button type="button" className="btn link-plain" onClick={() => setMode('pick')}>
+                Pick an existing customer instead
+              </button>
+            )}
+          </div>
+        ) : (
+          <CustomerPicker
+            customers={customers}
+            onPick={(c) => setCustomerId(String(c.id))}
+            onNew={(q) => {
+              const [first = '', ...rest] = q.trim().split(/\s+/).filter(Boolean);
+              setDraft((s) => ({ ...s, firstName: first, lastName: rest.join(' ') }));
+              setMode('new');
+            }}
+          />
+        )}
+      </div>
+
+      {ORDER_FIELDS.map((f) => (
         <label key={f.key} className="field">
           <span>
             {f.label}
             {f.required && <em> *</em>}
           </span>
-          <Input field={f} value={form[f.key]} onChange={(v) => set(f.key, v)} />
+          <Input
+            field={f}
+            value={form[f.key]}
+            extraOptions={extras[f.key] || []}
+            onChange={(v) => setForm((s) => ({ ...s, [f.key]: v }))}
+          />
         </label>
       ))}
 
@@ -303,7 +734,7 @@ function OrderForm({ existing, onSave, onCancel, onDelete }) {
         </button>
       </div>
 
-      {existing && (
+      {existing && onDelete && (
         <div className="danger">
           {!confirmDelete ? (
             <button type="button" className="btn link" onClick={() => setConfirmDelete(true)}>
@@ -320,7 +751,49 @@ function OrderForm({ existing, onSave, onCancel, onDelete }) {
   );
 }
 
-function Input({ field, value, onChange }) {
+function CustomerPicker({ customers, onPick, onNew }) {
+  const [q, setQ] = useState('');
+
+  const matches = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    const sorted = [...customers].sort((a, b) => fullName(a).localeCompare(fullName(b)));
+    const list = needle
+      ? sorted.filter((c) =>
+          [fullName(c), c.phone, c.address].map((v) => String(v ?? '').toLowerCase()).join(' ').includes(needle)
+        )
+      : sorted;
+    return list.slice(0, 6);
+  }, [customers, q]);
+
+  return (
+    <div className="panel">
+      <input
+        type="search"
+        placeholder="Search customers by name or phone…"
+        value={q}
+        onChange={(e) => setQ(e.target.value)}
+      />
+      <ul className="results">
+        {matches.map((c) => (
+          <li key={c.id}>
+            <button type="button" className="result" onClick={() => onPick(c)}>
+              <strong>{fullName(c)}</strong>
+              <span className="muted small">{[c.phone, c.address].filter(Boolean).join(' · ')}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {q.trim() && matches.length === 0 && <p className="muted small">No matching customer.</p>}
+      <button type="button" className="btn ghost" onClick={() => onNew(q)}>
+        ＋ New customer{q.trim() ? ` “${q.trim()}”` : ''}
+      </button>
+    </div>
+  );
+}
+
+/* ------------------------------ inputs ------------------------------ */
+
+function Input({ field, value, onChange, extraOptions = [] }) {
   const common = {
     value,
     required: field.required,
@@ -329,7 +802,9 @@ function Input({ field, value, onChange }) {
   };
   switch (field.type) {
     case 'select':
-      return (
+      return field.allowOther ? (
+        <SelectOther field={field} value={value} onChange={onChange} extraOptions={extraOptions} />
+      ) : (
         <select {...common}>
           <option value="">Select…</option>
           {field.options.map((o) => (
@@ -352,6 +827,52 @@ function Input({ field, value, onChange }) {
   }
 }
 
+// Dropdown with an "Other..." choice that reveals a text box for a brand-new value.
+function SelectOther({ field, value, onChange, extraOptions }) {
+  const options = useMemo(() => uniqueCI([...field.options, ...extraOptions]), [field.options, extraOptions]);
+  const match = options.find((o) => o.toLowerCase() === String(value).trim().toLowerCase());
+  const [other, setOther] = useState(Boolean(String(value).trim()) && !match);
+
+  const onSelect = (v) => {
+    if (v === OTHER) {
+      setOther(true);
+      onChange('');
+    } else {
+      setOther(false);
+      onChange(v);
+    }
+  };
+
+  return (
+    <>
+      <select
+        required={field.required}
+        value={other ? OTHER : match ?? ''}
+        onChange={(e) => onSelect(e.target.value)}
+      >
+        <option value="">Select…</option>
+        {options.map((o) => (
+          <option key={o} value={o}>
+            {o}
+          </option>
+        ))}
+        <option value={OTHER}>Other (add new)…</option>
+      </select>
+      {other && (
+        <input
+          type="text"
+          className="other-input"
+          autoFocus
+          required
+          placeholder={`New ${field.label.toLowerCase()}`}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </>
+  );
+}
+
 /* ---------------------------- settings ---------------------------- */
 
 function Settings({ config, onSave, onClear }) {
@@ -363,10 +884,10 @@ function Settings({ config, onSave, onClear }) {
   const test = async () => {
     setTesting(true);
     setMsg('');
-    saveConfig({ url, token });
+    api.saveConfig({ url, token });
     try {
-      const orders = await listOrders();
-      setMsg(`✓ Connected. ${orders.length} order(s) found.`);
+      const { customers, orders } = await api.listAll();
+      setMsg(`✓ Connected. ${customers.length} customer(s), ${orders.length} order(s) found.`);
     } catch (e) {
       setMsg(`✗ ${e.message}`);
     } finally {
@@ -409,14 +930,18 @@ function Settings({ config, onSave, onClear }) {
       </label>
       {msg && <div className={`banner ${msg.startsWith('✓') ? 'ok' : 'error'}`}>{msg}</div>}
       <div className="actions">
-        <button className="btn primary" type="submit">Save</button>
+        <button className="btn primary" type="submit">
+          Save
+        </button>
         <button className="btn ghost" type="button" onClick={test} disabled={testing || !url || !token}>
           {testing ? 'Testing…' : 'Test connection'}
         </button>
       </div>
       {config.url && (
         <div className="danger">
-          <button type="button" className="btn link" onClick={onClear}>Disconnect this device</button>
+          <button type="button" className="btn link" onClick={onClear}>
+            Disconnect this device
+          </button>
         </div>
       )}
     </form>
