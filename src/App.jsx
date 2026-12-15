@@ -4,6 +4,70 @@ import * as api from './api.js';
 
 const OTHER = '__other__';
 
+/* ------------------------------ routing ------------------------------ */
+// Hash routes (#/orders, #/customers/<id>, ...) so the browser back button works
+// and GitHub Pages needs no server config.
+
+const parseRoute = (hash) => {
+  const [a, b, c] = hash
+    .replace(/^#\/?/, '')
+    .split('/')
+    .filter(Boolean)
+    .map(decodeURIComponent);
+  if (a === 'customers') {
+    if (b === 'new') return { tab: 'customers', sub: { type: 'newCustomer' } };
+    if (b && c === 'edit') return { tab: 'customers', sub: { type: 'editCustomer', id: b } };
+    if (b && c === 'order') return { tab: 'customers', sub: { type: 'order', customerId: b } };
+    if (b) return { tab: 'customers', sub: { type: 'customer', id: b } };
+    return { tab: 'customers', sub: null };
+  }
+  if (a === 'orders' && b) return { tab: 'orders', sub: { type: 'order', id: b } };
+  if (a === 'new') return { tab: 'new', sub: null };
+  if (a === 'settings') return { tab: 'settings', sub: null };
+  return { tab: 'orders', sub: null };
+};
+
+const pathFor = (s) => {
+  switch (s.type) {
+    case 'customer':
+      return `/customers/${encodeURIComponent(s.id)}`;
+    case 'editCustomer':
+      return `/customers/${encodeURIComponent(s.id)}/edit`;
+    case 'newCustomer':
+      return '/customers/new';
+    default: // order
+      return s.id
+        ? `/orders/${encodeURIComponent(s.id)}`
+        : `/customers/${encodeURIComponent(s.customerId)}/order`;
+  }
+};
+
+let navigated = false; // true once the user has moved within the app, so history.back() stays inside it
+
+const navigate = (path, { replace = false } = {}) => {
+  if (replace) {
+    window.location.replace(`#${path}`);
+  } else {
+    navigated = true;
+    window.location.hash = path;
+  }
+};
+
+const goBack = (fallback) => (navigated ? window.history.back() : navigate(fallback, { replace: true }));
+
+function useRoute() {
+  const [hash, setHash] = useState(window.location.hash);
+  useEffect(() => {
+    const onChange = () => {
+      setHash(window.location.hash);
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener('hashchange', onChange);
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
+  return parseRoute(hash);
+}
+
 /* ----------------------------- helpers ----------------------------- */
 
 const todayStr = () => {
@@ -69,8 +133,8 @@ const prepare = (fields, form) =>
 
 export default function App() {
   const [config, setConfig] = useState(api.getConfig());
-  const [tab, setTab] = useState('orders');
-  const [sub, setSub] = useState(null); // detail screen: { type, id?, customerId?, back }
+  const { tab, sub } = useRoute();
+  const [loaded, setLoaded] = useState(false);
   const [customers, setCustomers] = useState([]);
   const [orders, setOrders] = useState([]);
   const [options, setOptions] = useState({});
@@ -112,6 +176,7 @@ export default function App() {
       setError(e.message);
     } finally {
       setLoading(false);
+      setLoaded(true);
     }
   }, [configured]);
 
@@ -135,12 +200,9 @@ export default function App() {
     return m;
   }, [orders]);
 
-  const go = (next) => setSub({ ...next, back: sub });
-  const close = () => setSub(sub?.back ?? null);
-  const switchTab = (t) => {
-    setSub(null);
-    setTab(t);
-  };
+  const go = (next) => navigate(pathFor(next));
+  const close = () => goBack(`/${tab}`);
+  const switchTab = (t) => navigate(`/${t}`);
 
   /* ---- mutations ---- */
 
@@ -219,7 +281,7 @@ export default function App() {
           onSave={(c) => {
             api.saveConfig(c);
             setConfig(api.getConfig());
-            setTab('orders');
+            navigate('/orders');
           }}
           onClear={() => {
             api.clearConfig();
@@ -234,7 +296,23 @@ export default function App() {
 
   let body = null;
 
-  if (sub?.type === 'customer') {
+    const notFound =
+    ((sub?.type === 'customer' || sub?.type === 'editCustomer') && !customerById.has(String(sub.id))) ||
+    (sub?.type === 'order' && sub.id && !orders.some((o) => o.id === sub.id)) ||
+    (sub?.type === 'order' && !sub.id && !customerById.has(String(sub.customerId)));
+
+  if (notFound) {
+    body = loaded ? (
+      <>
+        <p className="muted center">Not found. It may have been deleted.</p>
+        <button className="btn ghost" onClick={() => navigate(`/${tab}`, { replace: true })}>
+          Back to list
+        </button>
+      </>
+    ) : (
+      <p className="muted center">Loading…</p>
+    );
+  } else if (sub?.type === 'customer') {
     const c = customerById.get(String(sub.id));
     body = c ? (
       <CustomerDetail
@@ -261,14 +339,14 @@ export default function App() {
         onSave={async (form) => {
           const saved = await saveCustomer(form, c);
           if (c) close();
-          else setSub({ type: 'customer', id: saved.id, back: sub.back });
+          else navigate(`/customers/${encodeURIComponent(saved.id)}`, { replace: true });
         }}
         onCancel={close}
         onDelete={
           c && orderCount === 0
             ? async () => {
                 await removeCustomer(c);
-                setSub(null);
+                navigate('/customers', { replace: true });
               }
             : null
         }
@@ -292,7 +370,7 @@ export default function App() {
           existing
             ? async () => {
                 await removeOrder(existing);
-                setSub(null);
+                goBack('/orders');
               }
             : null
         }
