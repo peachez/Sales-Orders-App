@@ -30,6 +30,12 @@ const fmtDate = (v) => {
 const orderSortKey = (o) => `${String(o.orderDate || o.createdAt || '').slice(0, 10)}|${o.createdAt || ''}`;
 const byNewest = (a, b) => orderSortKey(b).localeCompare(orderSortKey(a));
 
+// Choices for a dropdown: the Options tab if it has any, otherwise the starting list from fields.js.
+const optionsFor = (options, f) => {
+  const fromSheet = options?.[f.key] ?? (f.optionsKey ? options?.[f.optionsKey] : undefined);
+  return uniqueCI(fromSheet && fromSheet.length ? fromSheet : f.options || []);
+};
+
 const uniqueCI = (list) => {
   const seen = new Set();
   return list.filter((v) => {
@@ -67,6 +73,7 @@ export default function App() {
   const [sub, setSub] = useState(null); // detail screen: { type, id?, customerId?, back }
   const [customers, setCustomers] = useState([]);
   const [orders, setOrders] = useState([]);
+  const [options, setOptions] = useState({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
@@ -86,6 +93,21 @@ export default function App() {
       const data = await api.listAll();
       setCustomers(data.customers);
       setOrders(data.orders);
+      setOptions(data.options);
+      // First run: copy the starting dropdown values from fields.js into the Options tab.
+      const missing = {};
+      [...CUSTOMER_FIELDS, ...ORDER_FIELDS]
+        .filter((f) => f.type === 'select')
+        .forEach((f) => {
+          if (!(data.options[f.key] || []).length) missing[f.key] = f.options || [];
+        });
+      if (Object.keys(missing).length) {
+        try {
+          setOptions(await api.seedOptions(missing));
+        } catch {
+          /* not fatal: dropdowns fall back to the starting list */
+        }
+      }
     } catch (e) {
       setError(e.message);
     } finally {
@@ -122,7 +144,19 @@ export default function App() {
 
   /* ---- mutations ---- */
 
+  // Any dropdown value that isn't in the Options tab yet gets added there.
+  const ensureOptions = async (fields, values) => {
+    for (const f of fields.filter((x) => x.type === 'select')) {
+      const v = String(values[f.key] ?? '').trim();
+      if (!v) continue;
+      if (optionsFor(options, f).some((o) => o.toLowerCase() === v.toLowerCase())) continue;
+      const next = await api.addOption(f.key, v);
+      setOptions((o) => ({ ...o, [f.key]: next }));
+    }
+  };
+
   const saveCustomer = async (form, existing) => {
+    await ensureOptions(CUSTOMER_FIELDS, form);
     if (existing) {
       const saved = await api.updateRecord('Customers', { ...form, id: existing.id });
       setCustomers((cs) => cs.map((c) => (c.id === saved.id ? saved : c)));
@@ -145,7 +179,9 @@ export default function App() {
   const saveOrder = async ({ customerId, customerDraft, order }, existing) => {
     let cid = customerId;
     let created = null;
+    await ensureOptions(ORDER_FIELDS, order);
     if (customerDraft) {
+      await ensureOptions(CUSTOMER_FIELDS, customerDraft);
       created = await api.addRecord('Customers', customerDraft);
       setCustomers((cs) => [...cs, created]);
       cid = created.id;
@@ -215,10 +251,12 @@ export default function App() {
   } else if (sub?.type === 'editCustomer' || sub?.type === 'newCustomer') {
     const c = sub.type === 'editCustomer' ? customerById.get(String(sub.id)) : null;
     const orderCount = c ? statsByCustomer.get(String(c.id))?.count || 0 : 0;
+    console.log(options);
     body = (
       <CustomerForm
         key={sub.id || 'new'}
         existing={c}
+        options={options}
         orderCount={orderCount}
         onSave={async (form) => {
           const saved = await saveCustomer(form, c);
@@ -244,7 +282,7 @@ export default function App() {
         existing={existing}
         presetCustomerId={sub.customerId}
         customers={customers}
-        orders={orders}
+        options={options}
         onSave={async (payload) => {
           await saveOrder(payload, existing);
           close();
@@ -265,7 +303,7 @@ export default function App() {
       <OrderForm
         key="new"
         customers={customers}
-        orders={orders}
+        options={options}
         onSave={async (payload) => {
           await saveOrder(payload, null);
           switchTab('orders');
@@ -550,7 +588,7 @@ function CustomerDetail({ customer, orders, onBack, onEdit, onNewOrder, onOpenOr
   );
 }
 
-function CustomerForm({ existing, orderCount, onSave, onCancel, onDelete }) {
+function CustomerForm({ existing, options, orderCount, onSave, onCancel, onDelete }) {
   const [form, setForm] = useState(() => initialValues(CUSTOMER_FIELDS, existing));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -581,15 +619,11 @@ function CustomerForm({ existing, orderCount, onSave, onCancel, onDelete }) {
   return (
     <form className="form" onSubmit={submit}>
       <h2>{existing ? 'Edit customer' : 'New customer'}</h2>
-      {CUSTOMER_FIELDS.map((f) => (
-        <label key={f.key} className="field">
-          <span>
-            {f.label}
-            {f.required && <em> *</em>}
-          </span>
-          <Input field={f} value={form[f.key]} onChange={(v) => setForm((s) => ({ ...s, [f.key]: v }))} />
-        </label>
-      ))}
+      <FieldList
+        fields={CUSTOMER_FIELDS}
+        values={form}
+        options={options}
+        onChange={(k, v) => setForm((s) => ({ ...s, [k]: v }))} />
       {err && <div className="banner error">{err}</div>}
       <div className="actions">
         <button type="submit" className="btn primary" disabled={busy}>
@@ -625,7 +659,7 @@ function CustomerForm({ existing, orderCount, onSave, onCancel, onDelete }) {
 
 /* ------------------------------ order form ------------------------------ */
 
-function OrderForm({ existing, presetCustomerId, customers, orders, onSave, onCancel, onDelete }) {
+function OrderForm({ existing, presetCustomerId, customers, options, onSave, onCancel, onDelete }) {
   const [customerId, setCustomerId] = useState(String(existing?.customerId ?? presetCustomerId ?? ''));
   const [mode, setMode] = useState(!existing && customers.length === 0 ? 'new' : 'pick');
   const [draft, setDraft] = useState(() => initialValues(CUSTOMER_FIELDS, null));
@@ -635,15 +669,6 @@ function OrderForm({ existing, presetCustomerId, customers, orders, onSave, onCa
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const selected = customers.find((c) => String(c.id) === customerId) || null;
-
-  // Distinct values already used in orders, so a newly typed "Other" shows up as a normal choice next time.
-  const extras = useMemo(() => {
-    const out = {};
-    ORDER_FIELDS.filter((f) => f.allowOther).forEach((f) => {
-      out[f.key] = uniqueCI(orders.map((o) => String(o[f.key] ?? '').trim()));
-    });
-    return out;
-  }, [orders]);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -700,15 +725,11 @@ function OrderForm({ existing, presetCustomerId, customers, orders, onSave, onCa
         ) : mode === 'new' ? (
           <div className="panel">
             <p className="muted small">New customer</p>
-            {CUSTOMER_FIELDS.map((f) => (
-              <label key={f.key} className="field">
-                <span>
-                  {f.label}
-                  {f.required && <em> *</em>}
-                </span>
-                <Input field={f} value={draft[f.key]} onChange={(v) => setDraft((s) => ({ ...s, [f.key]: v }))} />
-              </label>
-            ))}
+            <FieldList
+              fields={CUSTOMER_FIELDS}
+              values={draft}
+              options={options}
+              onChange={(k, v) => setDraft((s) => ({ ...s, [k]: v }))} />
             {customers.length > 0 && (
               <button type="button" className="btn link-plain" onClick={() => setMode('pick')}>
                 Pick an existing customer instead
@@ -728,20 +749,11 @@ function OrderForm({ existing, presetCustomerId, customers, orders, onSave, onCa
         )}
       </div>
 
-      {ORDER_FIELDS.map((f) => (
-        <label key={f.key} className="field">
-          <span>
-            {f.label}
-            {f.required && <em> *</em>}
-          </span>
-          <Input
-            field={f}
-            value={form[f.key]}
-            extraOptions={extras[f.key] || []}
-            onChange={(v) => setForm((s) => ({ ...s, [f.key]: v }))}
-          />
-        </label>
-      ))}
+      <FieldList
+        fields={ORDER_FIELDS}
+        values={form}
+        options={options}
+        onChange={(k, v) => setForm((s) => ({ ...s, [k]: v }))} />
 
       {err && <div className="banner error">{err}</div>}
 
@@ -811,9 +823,57 @@ function CustomerPicker({ customers, onPick, onNew }) {
   );
 }
 
+/* ------------------------------ field groups ------------------------------ */
+
+// Renders fields in order. Fields sharing a `group` name are collected into one
+// <fieldset> placed where the group's first field appears.
+function FieldList({ fields, values, options, onChange }) {
+  const blocks = [];
+  const groups = new Map();
+  fields.forEach((f) => {
+    if (!f.group) return blocks.push({ fields: [f] });
+    if (!groups.has(f.group)) {
+      const b = { group: f.group, fields: [] };
+      groups.set(f.group, b);
+      blocks.push(b);
+    }
+    groups.get(f.group).fields.push(f);
+  });
+
+  const row = (f) => (
+    <label key={f.key} className="field">
+      <span>
+        {f.label}
+        {f.required && <em> *</em>}
+      </span>
+      <Input
+        field={f}
+        value={values[f.key]}
+        options={optionsFor(options, f)}
+        onChange={(v) => onChange(f.key, v)}
+      />
+    </label>
+  );
+
+  return (
+    <>
+      {blocks.map((b) =>
+        b.group ? (
+          <fieldset key={`group:${b.group}`} className="field-group">
+            <legend>{b.group}</legend>
+            {b.fields.map(row)}
+          </fieldset>
+        ) : (
+          row(b.fields[0])
+        )
+      )}
+    </>
+  );
+}
+
 /* ------------------------------ inputs ------------------------------ */
 
-function Input({ field, value, onChange, extraOptions = [] }) {
+function Input({ field, value, onChange, options = [] }) {
   const common = {
     value,
     required: field.required,
@@ -821,17 +881,10 @@ function Input({ field, value, onChange, extraOptions = [] }) {
     onChange: (e) => onChange(e.target.value),
   };
   switch (field.type) {
+    case 'checkbox':
+      return <input type="checkbox" required={field.required}  checked={Boolean(value)} onChange={(e) => onChange(e.target.checked)} />;
     case 'select':
-      return field.allowOther ? (
-        <SelectOther field={field} value={value} onChange={onChange} extraOptions={extraOptions} />
-      ) : (
-        <select {...common}>
-          <option value="">Select…</option>
-          {field.options.map((o) => (
-            <option key={o}>{o}</option>
-          ))}
-        </select>
-      );
+      return <SelectOther field={field} value={value} onChange={onChange} options={options} />;
     case 'textarea':
       return <textarea rows={3} {...common} />;
     case 'money':
@@ -848,8 +901,7 @@ function Input({ field, value, onChange, extraOptions = [] }) {
 }
 
 // Dropdown with an "Other..." choice that reveals a text box for a brand-new value.
-function SelectOther({ field, value, onChange, extraOptions }) {
-  const options = useMemo(() => uniqueCI([...field.options, ...extraOptions]), [field.options, extraOptions]);
+function SelectOther({ field, value, onChange, options }) {
   const match = options.find((o) => o.toLowerCase() === String(value).trim().toLowerCase());
   const [other, setOther] = useState(Boolean(String(value).trim()) && !match);
 

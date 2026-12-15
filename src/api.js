@@ -31,15 +31,15 @@ async function parse(res) {
   return data;
 }
 
-// Returns { customers: [...], orders: [...] }
+// Returns { customers, orders, options } where options is { fieldKey: [values] }
 export async function listAll() {
   const { url, token } = getConfig();
   const res = await fetch(`${url}?action=list&token=${encodeURIComponent(token)}`);
   const data = await parse(res);
-  if (!data.customers || !data.orders) {
+  if (!data.customers || !data.orders || !data.options) {
     throw new Error('The sheet script is out of date. Paste the new Code.gs and deploy a new version.');
   }
-  return { customers: data.customers, orders: data.orders };
+  return { customers: data.customers, orders: data.orders, options: data.options };
 }
 
 async function post(body) {
@@ -51,6 +51,11 @@ async function post(body) {
   });
   return parse(res);
 }
+
+// Adds one value to a dropdown's column on the Options tab; returns that field's full list.
+export const addOption = (field, value) => post({ action: 'addOption', field, value }).then((d) => d.values);
+// Seeds columns that are empty/missing; returns the full options map.
+export const seedOptions = (defaults) => post({ action: 'seedOptions', defaults }).then((d) => d.options);
 
 // sheet is 'Customers' or 'Orders'
 export const addRecord = (sheet, record) => post({ action: 'add', sheet, record }).then((d) => d.record);

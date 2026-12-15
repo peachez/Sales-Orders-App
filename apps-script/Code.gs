@@ -10,8 +10,12 @@
  *   Customers - one row per person
  *   Orders    - one row per order, linked to a customer by customerId
  *               (customerName is filled in for readability in the sheet)
+ *   Options   - dropdown choices: one column per dropdown field (header = field
+ *               key), one value per row. Edit it by hand any time.
  */
 const SECRET = 'CHANGE-ME-to-a-long-random-string';
+
+const OPTIONS_TAB = 'Options';
 
 const TABS = {
   Customers: ['id', 'createdAt', 'updatedAt'],
@@ -22,7 +26,7 @@ function doGet(e) {
   return handle_(() => {
     auth_(e.parameter.token);
     if (e.parameter.action !== 'list') throw new Error('Unknown action');
-    return { customers: readAll_('Customers'), orders: readAll_('Orders') };
+    return { customers: readAll_('Customers'), orders: readAll_('Orders'), options: readOptions_() };
   });
 }
 
@@ -30,10 +34,13 @@ function doPost(e) {
   return handle_(() => {
     const body = JSON.parse(e.postData.contents);
     auth_(body.token);
-    if (!TABS[body.sheet]) throw new Error('Unknown sheet');
+    const isOptionsAction = body.action === 'addOption' || body.action === 'seedOptions';
+    if (!isOptionsAction && !TABS[body.sheet]) throw new Error('Unknown sheet');
     const lock = LockService.getScriptLock();
     lock.waitLock(10000);
     try {
+      if (body.action === 'addOption') return { values: addOption_(body.field, body.value) };
+      if (body.action === 'seedOptions') return { options: seedOptions_(body.defaults || {}) };
       if (body.action === 'add') return { record: add_(body.sheet, body.record) };
       if (body.action === 'update') return { record: update_(body.sheet, body.record) };
       if (body.action === 'delete') return remove_(body.sheet, body.id);
@@ -67,6 +74,76 @@ function sheet_(tab) {
     sh.setFrozenRows(1);
   }
   return sh;
+}
+
+// ---- Options tab ----
+
+function optionsSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return ss.getSheetByName(OPTIONS_TAB) || ss.insertSheet(OPTIONS_TAB);
+}
+
+function optionHeaders_(sh) {
+  if (sh.getLastColumn() === 0) return [];
+  return sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
+}
+
+// Returns { fieldKey: [values...] }; blank cells are skipped.
+function readOptions_() {
+  const sh = optionsSheet_();
+  const out = {};
+  const headers = optionHeaders_(sh);
+  if (!headers.length) return out;
+  const last = sh.getLastRow();
+  const rows = last > 1 ? sh.getRange(2, 1, last - 1, headers.length).getValues() : [];
+  headers.forEach((h, c) => {
+    if (!h) return;
+    out[h] = rows.map((r) => String(r[c]).trim()).filter(String);
+  });
+  return out;
+}
+
+function optionColumn_(sh, field) {
+  const headers = optionHeaders_(sh);
+  let idx = headers.indexOf(field);
+  if (idx === -1) {
+    idx = headers.length;
+    sh.getRange(1, idx + 1).setValue(field).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return idx + 1;
+}
+
+function addOption_(field, value) {
+  field = String(field || '').trim();
+  value = String(value || '').trim();
+  if (!field || !value) throw new Error('Missing option field or value');
+  const sh = optionsSheet_();
+  const col = optionColumn_(sh, field);
+  const last = Math.max(sh.getLastRow(), 1);
+  const cells = last > 1 ? sh.getRange(2, col, last - 1, 1).getValues() : [];
+  const existing = cells.map((r) => String(r[0]).trim()).filter(String);
+  const dupe = existing.filter((v) => v.toLowerCase() === value.toLowerCase())[0];
+  if (dupe) return existing;
+  let lastFilled = 1;
+  cells.forEach((r, i) => {
+    if (String(r[0]).trim()) lastFilled = i + 2;
+  });
+  sh.getRange(lastFilled + 1, col).setNumberFormat('@').setValue(value);
+  return existing.concat(value);
+}
+
+// Fills a field's column with starting values only if that column is missing or empty.
+function seedOptions_(defaults) {
+  const sh = optionsSheet_();
+  const current = readOptions_();
+  Object.keys(defaults).forEach((field) => {
+    const vals = (defaults[field] || []).map((v) => String(v).trim()).filter(String);
+    if (!vals.length || (current[field] || []).length) return;
+    const col = optionColumn_(sh, field);
+    sh.getRange(2, col, vals.length, 1).setNumberFormat('@').setValues(vals.map((v) => [v]));
+  });
+  return readOptions_();
 }
 
 function headers_(sh) {
